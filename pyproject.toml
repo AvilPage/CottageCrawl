@@ -13,7 +13,13 @@ dependencies = [
     "feedparser>=6.0.11",
     "httpx>=0.27.0",
     "trafilatura>=1.9.0",
+    "warcio>=1.7.4",
 ]
+
+[project.optional-dependencies]
+# Only needed for `cottagecrawl export-warc` against a db that went through the
+# short-lived zstd-BLOB storage experiment; not needed for normal crawling.
+legacy = ["zstandard>=0.22.0"]
 
 [project.scripts]
 cottagecrawl = "cottagecrawl.cli:main"

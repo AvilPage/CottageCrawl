@@ -6,3 +6,4 @@ data/smallweb.db-shm
 *.egg-info/
 build/
 dist/
+data/*

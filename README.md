@@ -1,9 +1,10 @@
 # Cottage Crawl
 
 Free, monthly crawler for the [kagisearch/smallweb](https://github.com/kagisearch/smallweb)
-feed list (~27k personal blog RSS/Atom feeds). Fetches every feed, stores new
-posts in a local SQLite database, and re-commits the database back to the
-repo on each run — no paid infra required.
+feed list (~27k personal blog RSS/Atom feeds). Fetches every feed, tracks
+crawl status in a local SQLite database, and archives every page's raw HTTP
+response into standard [WARC](https://iipc.github.io/warc-specifications/)
+files (one `.warc.gz` per domain) — no paid infra required.
 
 ## How it works
 
@@ -16,13 +17,20 @@ repo on each run — no paid infra required.
   skip feeds checked too recently (`--recheck-hours`, default 6h).
 - **`cottagecrawl crawl` also crawls each site's full pages by default.**
   After refreshing a feed's entries, it follows same-domain links from that
-  site's homepage (depth-limited BFS, robots.txt respected) and stores raw
-  HTML + extracted readable text for every page found. This is scoped to
-  the exact same set of sites the run just processed, so `--limit N` caps
-  both the feed refresh *and* the page crawl to the first N sites. Pass
-  `--skip-pages` to only refresh feed entries (the old behavior). Tune with
-  `--depth`, `--max-pages-per-site`, `--no-html`, `--ignore-robots`,
-  `--page-concurrency`, `--page-crawl-delay`.
+  site's homepage (depth-limited BFS, robots.txt respected) and archives the
+  full raw HTTP response (status line, headers, body) of every page found
+  into a per-domain WARC file under `data/warc/<first-letter>/<domain>.warc.gz`
+  — the same archival format used by Common Crawl and the Internet Archive,
+  readable with standard tools like `warcio`/`pywb`. Only lightweight
+  metadata (URL, title, status code, byte offset/length into the WARC file)
+  is kept in SQLite, which keeps the database itself small no matter how
+  much page content is archived. This is scoped to the exact same set of
+  sites the run just processed, so `--limit N` caps both the feed refresh
+  *and* the page crawl to the first N sites. Pass `--skip-pages` to only
+  refresh feed entries (the old behavior). Tune with `--depth`,
+  `--max-pages-per-site`, `--no-archive` (skip archiving raw content, keep
+  metadata only), `--warc-dir`, `--ignore-robots`, `--page-concurrency`,
+  `--page-crawl-delay`.
 - **One full crawl per calendar month**: `cottagecrawl crawl` records which
   month (`YYYY-MM`) each run belongs to and refuses to start a second full
   crawl in the same month (pass `--force` to override). Runs made with
@@ -31,7 +39,13 @@ repo on each run — no paid infra required.
 - **`.github/workflows/crawl.yml`** runs the script on the 1st of every month
   via GitHub Actions cron, then commits the updated `data/cottage-crawl.db` back
   to the repository. On a **public** GitHub repo, Actions minutes are free
-  and unlimited, so this costs nothing to run indefinitely.
+  and unlimited, so this costs nothing to run indefinitely. Because each
+  domain's WARC file stays well under GitHub's 100MB per-file limit (pages
+  are sharded by domain, not lumped into one giant archive), `data/warc/`
+  can be committed directly too; for a full 40k-site crawl, consider
+  publishing `data/warc/` via Git LFS or GitHub Releases instead of the
+  normal working tree, since raw archived content will still add up to tens
+  of GB over time even though the SQLite db itself stays small.
 - **`cottagecrawl seed`** builds `index.txt` by fetching every source listed
   in `sources.txt` (one URL per line, e.g. smallweb's raw feed list or
   nownownow.txt) and merging/deduplicating the URLs found in each. By
@@ -52,6 +66,10 @@ repo on each run — no paid infra required.
   subsequent `crawl`/`pages` runs — so re-running `cottagecrawl crawl
   --limit 1` repeatedly in the same month won't re-fetch that site's pages
   (pass `--page-recheck-hours 0` to force a re-crawl every time).
+- **`cottagecrawl slashindex`** generates a CSV containing just the unique
+  domain names found in `index.txt` (one domain per row, header `domain`),
+  useful for quick domain-only exports/spreadsheets without any URL paths
+  or scheme info.
 
 ## Setup
 
@@ -83,6 +101,8 @@ cottagecrawl crawl --limit 10 --skip-pages        # feed entries only, no page c
 cottagecrawl crawl --force                        # re-run a full crawl even if this month's is done
 cottagecrawl crawl --feeds-url other-list.txt     # crawl a different list instead of index.txt
 cottagecrawl status                               # show feed/entry/page counts, health, status by month
+cottagecrawl slashindex                           # writes domains.csv with unique domain names from index.txt
+cottagecrawl slashindex --index index.txt --output domains.csv
 cottagecrawl --version
 
 # cottagecrawl crawl already does a full-site page crawl for every site it
@@ -94,8 +114,11 @@ cottagecrawl --version
 # an earlier `--skip-pages` run.
 cottagecrawl pages --limit 10 --depth 1 --max-pages 5   # quick test run
 cottagecrawl pages                                       # depth=2, max 200 pages/site by default
-cottagecrawl pages --no-html                             # save space: store extracted text only
+cottagecrawl pages --no-archive                          # metadata only, skip writing WARC files
+cottagecrawl pages --warc-dir /path/to/warc               # write archives somewhere other than data/warc
 cottagecrawl pages --ignore-robots                       # not recommended
+cottagecrawl export-warc                                  # one-off: migrate a legacy db with html/text
+                                                            # columns into data/warc/, dropping those columns
 ```
 
 You can also run it without installing, via `uv run`:
@@ -114,12 +137,40 @@ uv run cottagecrawl status
   requests, and `pages_checked_at` (last time this site's full pages were
   crawled -- checked against `--page-recheck-hours` to skip re-crawling).
 - `entries` — one row per post, deduplicated per feed by guid/link.
-- `pages` — one row per crawled site page: url, title, extracted text,
-  raw HTML (unless `--no-html`), status code, link depth. Deduplicated per
-  feed by url.
+- `pages` — one row per crawled site page: url, title, status code,
+  content length, link depth, and (unless `--no-archive`) a pointer
+  (`warc_file`, `warc_offset`, `warc_length`) to that page's raw HTTP
+  response record in a per-domain WARC file under `data/warc/`. The actual
+  HTML/headers are *not* stored in SQLite -- only in the WARC files -- so
+  the database stays small regardless of how much content is archived.
+  Deduplicated per feed by url.
 - `runs` — one row per crawl run: month (`YYYY-MM`), whether it was a limited
   test run, totals, successes, failures, new entries, pages fetched, new
   pages.
+
+### Reading archived page content
+
+Every page's raw response lives in `data/warc/<letter>/<domain>.warc.gz`, a
+standard WARC file readable with [`warcio`](https://github.com/webrecorder/warcio)
+or any other WARC-compatible tool. Random access via the stored pointer:
+
+```python
+import sqlite3, io
+from warcio.archiveiterator import ArchiveIterator
+
+con = sqlite3.connect("data/cottage-crawl.db")
+url, warc_file, offset, length = con.execute(
+    "SELECT url, warc_file, warc_offset, warc_length FROM pages WHERE id = ?", (123,)
+).fetchone()[:4]
+with open(f"data/warc/{warc_file}", "rb") as fh:
+    fh.seek(offset)
+    chunk = fh.read(length)
+record = next(iter(ArchiveIterator(io.BytesIO(chunk))))
+html = record.content_stream().read()
+```
+
+Or iterate every record in a domain's file sequentially with
+`ArchiveIterator` directly on the open `.warc.gz` file, no offsets needed.
 
 Query examples:
 
