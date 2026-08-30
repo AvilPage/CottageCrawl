@@ -46,12 +46,21 @@ cottagecrawl crawl --limit 10                     # quick test run against a han
 cottagecrawl crawl --force                        # re-run a full crawl even if this month's is done
 cottagecrawl status                               # show feed/entry counts, health, status by month
 cottagecrawl --version
+
+# Crawl the full site behind each feed (not just RSS entries): follows
+# same-domain links from each site's homepage, respects robots.txt, and
+# stores raw HTML + extracted readable text per page.
+cottagecrawl pages --limit 10 --depth 1 --max-pages 5   # quick test run
+cottagecrawl pages                                       # depth=2, max 200 pages/site by default
+cottagecrawl pages --no-html                             # save space: store extracted text only
+cottagecrawl pages --ignore-robots                       # not recommended
 ```
 
 You can also run it without installing, via `uv run`:
 
 ```bash
 uv run cottagecrawl crawl --limit 10
+uv run cottagecrawl pages --limit 10 --depth 1 --max-pages 5
 uv run cottagecrawl status
 ```
 

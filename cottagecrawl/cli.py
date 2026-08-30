@@ -25,14 +25,28 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse, urldefrag
+from urllib.robotparser import RobotFileParser
+
 import feedparser
 import httpx
+import trafilatura
 
 DEFAULT_FEEDS_URL = "https://raw.githubusercontent.com/kagisearch/smallweb/main/smallweb.txt"
 DEFAULT_DB_PATH = Path("data") / "cottage-crawl.db"  # relative to the current working directory
 DEFAULT_CONCURRENCY = 40
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_RECHECK_HOURS = 6.0  # skip re-fetching a feed checked more recently than this
+DEFAULT_PAGE_CONCURRENCY = 10   # concurrent sites being crawled at once
+DEFAULT_PAGE_DEPTH = 2          # max link-follow depth from the site homepage
+DEFAULT_MAX_PAGES_PER_SITE = 200
+DEFAULT_PAGE_CRAWL_DELAY = 0.2  # polite delay between requests to the same site
+SKIP_EXTENSIONS = (
+    ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico", ".bmp",
+    ".pdf", ".zip", ".tar", ".gz", ".mp3", ".mp4", ".mov", ".avi", ".webm",
+    ".css", ".js", ".json", ".xml", ".woff", ".woff2", ".ttf", ".eot",
+)
 USER_AGENT = "cottage-crawl/1.0 (+https://github.com/kagisearch/smallweb; personal archive bot)"
 
 
@@ -71,6 +85,21 @@ CREATE TABLE IF NOT EXISTS entries (
 
 CREATE INDEX IF NOT EXISTS idx_entries_feed ON entries(feed_id);
 CREATE INDEX IF NOT EXISTS idx_entries_published ON entries(published);
+
+CREATE TABLE IF NOT EXISTS pages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    feed_id     INTEGER NOT NULL REFERENCES feeds(id),
+    url         TEXT NOT NULL,
+    title       TEXT,
+    text        TEXT,           -- extracted readable article text
+    html        TEXT,           -- raw page HTML (nullable if --no-html)
+    status_code INTEGER,
+    depth       INTEGER NOT NULL,
+    fetched_at  TEXT NOT NULL,
+    UNIQUE(feed_id, url)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pages_feed ON pages(feed_id);
 
 CREATE TABLE IF NOT EXISTS runs (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -254,6 +283,249 @@ def sort_urls_by_staleness(conn: sqlite3.Connection, urls: list[str]) -> list[st
     return sorted(urls, key=lambda u: checked_at.get(u) or "")
 
 
+class _LinkExtractor(HTMLParser):
+    """Minimal stdlib HTML parser that collects <a href> targets."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "a":
+            return
+        for name, value in attrs:
+            if name.lower() == "href" and value:
+                self.links.append(value)
+                break
+
+
+def extract_links(base_url: str, html: str) -> list[str]:
+    """Return absolute, same-domain, http(s) links found in `html`, minus fragments/binaries."""
+    parser = _LinkExtractor()
+    try:
+        parser.feed(html)
+    except Exception:  # noqa: BLE001 - malformed HTML shouldn't crash the crawl
+        return []
+    base_netloc = urlparse(base_url).netloc
+    out: list[str] = []
+    seen: set[str] = set()
+    for href in parser.links:
+        absolute = urljoin(base_url, href)
+        absolute, _frag = urldefrag(absolute)
+        parsed = urlparse(absolute)
+        if parsed.scheme not in ("http", "https"):
+            continue
+        if parsed.netloc != base_netloc:
+            continue
+        if parsed.path.lower().endswith(SKIP_EXTENSIONS):
+            continue
+        if absolute not in seen:
+            seen.add(absolute)
+            out.append(absolute)
+    return out
+
+
+class RobotsCache:
+    """Fetches and caches robots.txt permissions per domain."""
+
+    def __init__(self, client: httpx.AsyncClient, user_agent: str) -> None:
+        self._client = client
+        self._user_agent = user_agent
+        self._parsers: dict[str, RobotFileParser] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def can_fetch(self, url: str) -> bool:
+        parsed = urlparse(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        lock = self._locks.setdefault(origin, asyncio.Lock())
+        async with lock:
+            if origin not in self._parsers:
+                rp = RobotFileParser()
+                try:
+                    resp = await self._client.get(
+                        urljoin(origin, "/robots.txt"),
+                        headers={"User-Agent": self._user_agent},
+                        timeout=10.0,
+                    )
+                    if resp.status_code >= 400:
+                        rp.parse([])  # no robots.txt -> allow all
+                    else:
+                        rp.parse(resp.text.splitlines())
+                except httpx.HTTPError:
+                    rp.parse([])  # be permissive if robots.txt is unreachable
+                self._parsers[origin] = rp
+        return self._parsers[origin].can_fetch(self._user_agent, url)
+
+
+def extract_title_text(html: str, url: str) -> tuple[str | None, str | None]:
+    """Best-effort readable title/text extraction via trafilatura."""
+    try:
+        text = trafilatura.extract(html, url=url, include_comments=False, favor_recall=False)
+    except Exception:  # noqa: BLE001 - never let extraction crash the crawl
+        text = None
+    title = None
+    try:
+        metadata = trafilatura.extract_metadata(html, default_url=url)
+        if metadata:
+            title = metadata.title
+    except Exception:  # noqa: BLE001
+        title = None
+    return title, text
+
+
+async def crawl_site(
+    client: httpx.AsyncClient,
+    conn: sqlite3.Connection,
+    robots: RobotsCache,
+    feed_id: int,
+    start_url: str,
+    max_depth: int,
+    max_pages: int,
+    timeout: float,
+    store_html: bool,
+    respect_robots: bool,
+    crawl_delay: float,
+) -> tuple[int, int]:
+    """BFS-crawl one site starting at start_url. Returns (pages_fetched, pages_new)."""
+    existing_urls = {
+        row[0] for row in conn.execute("SELECT url FROM pages WHERE feed_id = ?", (feed_id,))
+    }
+    visited: set[str] = set()
+    queue: list[tuple[str, int]] = [(start_url, 0)]
+    fetched = 0
+    new_pages = 0
+
+    while queue and fetched < max_pages:
+        url, depth = queue.pop(0)
+        if url in visited:
+            continue
+        visited.add(url)
+
+        if respect_robots and not await robots.can_fetch(url):
+            continue
+
+        try:
+            resp = await client.get(
+                url, headers={"User-Agent": USER_AGENT}, timeout=timeout, follow_redirects=True
+            )
+        except httpx.HTTPError:
+            continue
+
+        fetched += 1
+        content_type = resp.headers.get("content-type", "")
+        html = resp.text if "html" in content_type or content_type == "" else None
+        title = text = None
+        if html:
+            title, text = extract_title_text(html, url)
+
+        is_new = url not in existing_urls
+        conn.execute(
+            "INSERT INTO pages (feed_id, url, title, text, html, status_code, depth, fetched_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(feed_id, url) DO UPDATE SET title=excluded.title, text=excluded.text, "
+            "html=excluded.html, status_code=excluded.status_code, fetched_at=excluded.fetched_at",
+            (feed_id, url, title, text, html if store_html else None, resp.status_code, depth, now_iso()),
+        )
+        conn.commit()
+        if is_new:
+            new_pages += 1
+
+        if html and depth < max_depth:
+            for link in extract_links(url, html):
+                if link not in visited:
+                    queue.append((link, depth + 1))
+
+        if crawl_delay:
+            await asyncio.sleep(crawl_delay)
+
+    return fetched, new_pages
+
+
+async def process_site_pages(
+    client: httpx.AsyncClient,
+    conn: sqlite3.Connection,
+    robots: RobotsCache,
+    sem: asyncio.Semaphore,
+    feed_id: int,
+    start_url: str,
+    max_depth: int,
+    max_pages: int,
+    timeout: float,
+    store_html: bool,
+    respect_robots: bool,
+    crawl_delay: float,
+) -> tuple[str, int, int]:
+    async with sem:
+        try:
+            fetched, new_pages = await crawl_site(
+                client, conn, robots, feed_id, start_url, max_depth, max_pages,
+                timeout, store_html, respect_robots, crawl_delay,
+            )
+            return "ok", fetched, new_pages
+        except Exception:  # noqa: BLE001 - keep crawling other sites regardless of per-site failure
+            log.exception("Unexpected error crawling site %s", start_url)
+            return "error", 0, 0
+
+
+async def run_pages(
+    db_path: Path,
+    concurrency: int,
+    timeout: float,
+    max_depth: int,
+    max_pages: int,
+    limit: int | None,
+    store_html: bool,
+    respect_robots: bool,
+    crawl_delay: float,
+) -> None:
+    conn = init_db(db_path)
+    rows = conn.execute(
+        "SELECT id, COALESCE(site_link, url) FROM feeds WHERE site_link IS NOT NULL OR url IS NOT NULL"
+    ).fetchall()
+    if limit is not None:
+        rows = rows[:limit]
+    log.info("Crawling pages for %d sites (depth=%d, max_pages_per_site=%d)", len(rows), max_depth, max_pages)
+
+    async with httpx.AsyncClient(http2=False) as client:
+        robots = RobotsCache(client, USER_AGENT)
+        sem = asyncio.Semaphore(concurrency)
+        tasks = [
+            asyncio.create_task(
+                process_site_pages(
+                    client, conn, robots, sem, feed_id, start_url, max_depth, max_pages,
+                    timeout, store_html, respect_robots, crawl_delay,
+                )
+            )
+            for feed_id, start_url in rows
+        ]
+        total = len(tasks)
+        results: list[tuple[str, int, int]] = []
+        t0 = time.monotonic()
+        log_every = max(1, total // 100) if total else 1
+        for completed, task in enumerate(asyncio.as_completed(tasks), start=1):
+            result = await task
+            results.append(result)
+            if completed % log_every == 0 or completed == total:
+                ok_so_far = sum(1 for status, _, _ in results if status == "ok")
+                pages_so_far = sum(f for _, f, _ in results)
+                new_so_far = sum(n for _, _, n in results)
+                pct = completed / total * 100 if total else 100
+                log.info(
+                    "Progress: %d/%d sites (%.1f%%) | ok=%d pages_fetched=%d new_pages=%d",
+                    completed, total, pct, ok_so_far, pages_so_far, new_so_far,
+                )
+        elapsed = time.monotonic() - t0
+
+    ok = sum(1 for status, _, _ in results if status == "ok")
+    total_pages = sum(f for _, f, _ in results)
+    new_pages = sum(n for _, _, n in results)
+    conn.close()
+    log.info(
+        "Done in %.1fs: %d sites, %d ok, %d pages fetched, %d new pages",
+        elapsed, len(rows), ok, total_pages, new_pages,
+    )
+
+
 async def run(
     feeds_url: str,
     db_path: Path,
@@ -350,6 +622,8 @@ def cmd_status(db_path: Path) -> None:
     try:
         feeds_total = conn.execute("SELECT COUNT(*) FROM feeds").fetchone()[0]
         entries_total = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+        pages_total = conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
+        pages_sites = conn.execute("SELECT COUNT(DISTINCT feed_id) FROM pages").fetchone()[0]
 
         status_rows = conn.execute(
             "SELECT COALESCE(last_status, 'never_checked') AS status, COUNT(*) "
@@ -366,6 +640,7 @@ def cmd_status(db_path: Path) -> None:
         print(f"Database: {db_path} ({db_size_mb:.1f} MB)")
         print(f"Feeds:    {feeds_total}")
         print(f"Entries:  {entries_total}")
+        print(f"Pages:    {pages_total} (from {pages_sites} sites)")
         print()
         print("Feed status breakdown:")
         for status, count in status_rows:
@@ -433,6 +708,19 @@ def main() -> None:
         help="Run a full crawl even if one already completed this month",
     )
 
+    pages_parser = subparsers.add_parser(
+        "pages", help="Crawl the full site (same-domain pages) behind each feed and store page content"
+    )
+    pages_parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database file")
+    pages_parser.add_argument("--concurrency", type=int, default=DEFAULT_PAGE_CONCURRENCY, help="Max sites crawled concurrently")
+    pages_parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-page HTTP timeout in seconds")
+    pages_parser.add_argument("--depth", type=int, default=DEFAULT_PAGE_DEPTH, help="Max link-follow depth from each site's homepage")
+    pages_parser.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES_PER_SITE, help="Max pages to fetch per site")
+    pages_parser.add_argument("--limit", type=int, default=None, help="Only crawl the first N sites (for testing)")
+    pages_parser.add_argument("--no-html", action="store_true", help="Don't store raw page HTML, only extracted text")
+    pages_parser.add_argument("--ignore-robots", action="store_true", help="Don't respect robots.txt (not recommended)")
+    pages_parser.add_argument("--crawl-delay", type=float, default=DEFAULT_PAGE_CRAWL_DELAY, help="Delay in seconds between requests to the same site")
+
     status_parser = subparsers.add_parser("status", help="Show database stats and last-run summary")
     status_parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database file")
 
@@ -444,6 +732,25 @@ def main() -> None:
 
     if args.command == "status":
         cmd_status(Path(args.db))
+        return
+
+    if args.command == "pages":
+        try:
+            asyncio.run(
+                run_pages(
+                    Path(args.db),
+                    args.concurrency,
+                    args.timeout,
+                    args.depth,
+                    args.max_pages,
+                    args.limit,
+                    not args.no_html,
+                    not args.ignore_robots,
+                    args.crawl_delay,
+                )
+            )
+        except KeyboardInterrupt:
+            sys.exit(130)
         return
 
     try:
