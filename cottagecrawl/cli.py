@@ -2,21 +2,25 @@
 """
 Cottage Crawl
 ----------------
-Fetches the feed list from kagisearch/smallweb (smallweb.txt), polls every
-RSS/Atom feed concurrently, and stores new entries in a local SQLite database.
-Also crawls the full site behind each feed (same-domain pages, depth-limited)
-and stores raw HTML + extracted readable text for every page.
+`cottagecrawl seed` merges feed/site URLs from sources.txt into index.txt.
+`cottagecrawl crawl` reads index.txt (by default) and, for each site,
+polls its RSS/Atom feed concurrently (async httpx + feedparser), then
+crawls the full site (same-domain pages, depth-limited BFS) and stores
+raw HTML + extracted readable text for every page. --limit N always takes
+the first N sites in index.txt, deterministically.
 
 Designed to be run on a schedule (e.g. monthly via GitHub Actions). Safe to
-re-run repeatedly: feeds, entries, and pages are upserted/deduplicated, so
-re-running only adds genuinely new posts/pages and refreshes health stats.
+re-run repeatedly: feeds, entries, and pages are upserted/deduplicated, and
+a site's pages aren't re-crawled within --page-recheck-hours (~monthly by
+default), so repeated runs don't refetch pages already crawled this month.
 
 Usage:
     cottagecrawl seed [--sources-file PATH] [--output PATH] [--dedupe-by {domain,url}]
     cottagecrawl crawl [--feeds-url URL] [--db PATH] [--concurrency N] [--timeout SECONDS]
                        [--limit N] [--recheck-hours HOURS] [--skip-pages]
                        [--depth N] [--max-pages-per-site N] [--no-html] [--ignore-robots]
-    cottagecrawl pages [--db PATH] [--depth N] [--max-pages N] [--limit N]
+                       [--page-recheck-hours HOURS]
+    cottagecrawl pages [--db PATH] [--depth N] [--max-pages N] [--limit N] [--recheck-hours HOURS]
     cottagecrawl status [--db PATH]
 """
 from __future__ import annotations
@@ -45,6 +49,7 @@ DEFAULT_DB_PATH = Path("data") / "cottage-crawl.db"  # relative to the current w
 DEFAULT_CONCURRENCY = 40
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_RECHECK_HOURS = 6.0  # skip re-fetching a feed checked more recently than this
+DEFAULT_PAGE_RECHECK_HOURS = 24.0 * 30  # ~monthly: skip re-crawling a site's pages checked more recently than this
 DEFAULT_PAGE_CONCURRENCY = 10   # concurrent sites being crawled at once
 DEFAULT_PAGE_DEPTH = 2          # max link-follow depth from the site homepage
 DEFAULT_MAX_PAGES_PER_SITE = 200
@@ -75,7 +80,8 @@ CREATE TABLE IF NOT EXISTS feeds (
     last_status     TEXT,       -- 'ok', 'http_error', 'parse_error', 'timeout', 'connection_error'
     consecutive_errors INTEGER NOT NULL DEFAULT 0,
     etag            TEXT,
-    last_modified   TEXT
+    last_modified   TEXT,
+    pages_checked_at TEXT       -- last time this site's full pages were crawled
 );
 
 CREATE TABLE IF NOT EXISTS entries (
@@ -162,6 +168,9 @@ def init_db(db_path: Path) -> sqlite3.Connection:
         conn.execute("ALTER TABLE runs ADD COLUMN pages_fetched INTEGER")
     if "new_pages" not in existing_cols:
         conn.execute("ALTER TABLE runs ADD COLUMN new_pages INTEGER")
+    feeds_cols = {row[1] for row in conn.execute("PRAGMA table_info(feeds)")}
+    if "pages_checked_at" not in feeds_cols:
+        conn.execute("ALTER TABLE feeds ADD COLUMN pages_checked_at TEXT")
     conn.commit()
     return conn
 
@@ -183,7 +192,13 @@ async def fetch_feed_list(client: httpx.AsyncClient, feeds_url: str) -> list[str
         resp.raise_for_status()
         text = resp.text
     else:
-        text = Path(feeds_url).read_text()
+        path = Path(feeds_url)
+        if not path.exists():
+            raise FileNotFoundError(
+                f"Feed list not found: {path}. Run `cottagecrawl seed` first to generate it "
+                f"(or pass --feeds-url to point at a different list)."
+            )
+        text = path.read_text()
     urls = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")]
     return dedupe_preserve_order(urls)
 
@@ -417,17 +432,6 @@ async def process_feed(
         return status, new_count, feed_id
 
 
-def sort_urls_by_staleness(conn: sqlite3.Connection, urls: list[str]) -> list[str]:
-    """Order urls so never-checked / least-recently-checked feeds come first.
-
-    This makes --limit rotate through the feed list across repeated runs
-    instead of always re-processing the same leading URLs.
-    """
-    rows = conn.execute("SELECT url, last_checked_at FROM feeds").fetchall()
-    checked_at = dict(rows)
-    return sorted(urls, key=lambda u: checked_at.get(u) or "")
-
-
 class _LinkExtractor(HTMLParser):
     """Minimal stdlib HTML parser that collects <a href> targets."""
 
@@ -530,8 +534,15 @@ async def crawl_site(
     store_html: bool,
     respect_robots: bool,
     crawl_delay: float,
-) -> tuple[int, int]:
-    """BFS-crawl one site starting at start_url. Returns (pages_fetched, pages_new)."""
+    recheck_hours: float = DEFAULT_PAGE_RECHECK_HOURS,
+) -> tuple[bool, int, int]:
+    """BFS-crawl one site starting at start_url. Returns (skipped, pages_fetched, pages_new)."""
+    cur = conn.execute("SELECT pages_checked_at FROM feeds WHERE id = ?", (feed_id,))
+    row = cur.fetchone()
+    pages_checked_at = row[0] if row else None
+    if recheck_hours > 0 and hours_since(pages_checked_at) < recheck_hours:
+        return True, 0, 0
+
     existing_urls = {
         row[0] for row in conn.execute("SELECT url FROM pages WHERE feed_id = ?", (feed_id,))
     }
@@ -583,7 +594,9 @@ async def crawl_site(
         if crawl_delay:
             await asyncio.sleep(crawl_delay)
 
-    return fetched, new_pages
+    conn.execute("UPDATE feeds SET pages_checked_at = ? WHERE id = ?", (now_iso(), feed_id))
+    conn.commit()
+    return False, fetched, new_pages
 
 
 async def process_site_pages(
@@ -599,14 +612,15 @@ async def process_site_pages(
     store_html: bool,
     respect_robots: bool,
     crawl_delay: float,
+    recheck_hours: float = DEFAULT_PAGE_RECHECK_HOURS,
 ) -> tuple[str, int, int]:
     async with sem:
         try:
-            fetched, new_pages = await crawl_site(
+            skipped, fetched, new_pages = await crawl_site(
                 client, conn, robots, feed_id, start_url, max_depth, max_pages,
-                timeout, store_html, respect_robots, crawl_delay,
+                timeout, store_html, respect_robots, crawl_delay, recheck_hours,
             )
-            return "ok", fetched, new_pages
+            return ("skipped" if skipped else "ok"), fetched, new_pages
         except Exception:  # noqa: BLE001 - keep crawling other sites regardless of per-site failure
             log.exception("Unexpected error crawling site %s", start_url)
             return "error", 0, 0
@@ -622,6 +636,7 @@ async def run_pages(
     store_html: bool,
     respect_robots: bool,
     crawl_delay: float,
+    recheck_hours: float = DEFAULT_PAGE_RECHECK_HOURS,
 ) -> None:
     conn = init_db(db_path)
     rows = conn.execute(
@@ -638,7 +653,7 @@ async def run_pages(
             asyncio.create_task(
                 process_site_pages(
                     client, conn, robots, sem, feed_id, start_url, max_depth, max_pages,
-                    timeout, store_html, respect_robots, crawl_delay,
+                    timeout, store_html, respect_robots, crawl_delay, recheck_hours,
                 )
             )
             for feed_id, start_url in rows
@@ -654,20 +669,22 @@ async def run_pages(
                 ok_so_far = sum(1 for status, _, _ in results if status == "ok")
                 pages_so_far = sum(f for _, f, _ in results)
                 new_so_far = sum(n for _, _, n in results)
+                skipped_so_far = sum(1 for status, _, _ in results if status == "skipped")
                 pct = completed / total * 100 if total else 100
                 log.info(
-                    "Progress: %d/%d sites (%.1f%%) | ok=%d pages_fetched=%d new_pages=%d",
-                    completed, total, pct, ok_so_far, pages_so_far, new_so_far,
+                    "Progress: %d/%d sites (%.1f%%) | ok=%d skipped=%d pages_fetched=%d new_pages=%d",
+                    completed, total, pct, ok_so_far, skipped_so_far, pages_so_far, new_so_far,
                 )
         elapsed = time.monotonic() - t0
 
     ok = sum(1 for status, _, _ in results if status == "ok")
+    skipped = sum(1 for status, _, _ in results if status == "skipped")
     total_pages = sum(f for _, f, _ in results)
     new_pages = sum(n for _, _, n in results)
     conn.close()
     log.info(
-        "Done in %.1fs: %d sites, %d ok, %d pages fetched, %d new pages",
-        elapsed, len(rows), ok, total_pages, new_pages,
+        "Done in %.1fs: %d sites, %d ok, %d skipped, %d pages fetched, %d new pages",
+        elapsed, len(rows), ok, skipped, total_pages, new_pages,
     )
 
 
@@ -686,6 +703,7 @@ async def run(
     store_html: bool = True,
     respect_robots: bool = True,
     page_crawl_delay: float = DEFAULT_PAGE_CRAWL_DELAY,
+    page_recheck_hours: float = DEFAULT_PAGE_RECHECK_HOURS,
 ) -> None:
     conn = init_db(db_path)
     month = current_month()
@@ -718,7 +736,9 @@ async def run(
         log.info("Fetching feed list from %s", feeds_url)
         urls = await fetch_feed_list(client, feeds_url)
         if limit is not None:
-            urls = sort_urls_by_staleness(conn, urls)[:limit]
+            # Deterministic: always the first N URLs in list order (e.g. index.txt
+            # from `cottagecrawl seed`), not rotated/reordered by staleness.
+            urls = urls[:limit]
         log.info("Loaded %d feed URLs", len(urls))
 
         sem = asyncio.Semaphore(concurrency)
@@ -774,7 +794,7 @@ async def run(
                 asyncio.create_task(
                     process_site_pages(
                         client, conn, robots, page_sem, feed_id, start_url, page_depth, max_pages_per_site,
-                        timeout, store_html, respect_robots, page_crawl_delay,
+                        timeout, store_html, respect_robots, page_crawl_delay, page_recheck_hours,
                     )
                 )
                 for feed_id, start_url in site_rows
@@ -785,12 +805,13 @@ async def run(
             for completed, task in enumerate(asyncio.as_completed(page_tasks), start=1):
                 page_results.append(await task)
                 if completed % page_log_every == 0 or completed == page_total:
+                    pages_skipped_so_far = sum(1 for status, _, _ in page_results if status == "skipped")
                     pages_so_far = sum(f for _, f, _ in page_results)
                     new_pages_so_far = sum(n for _, _, n in page_results)
                     pct = completed / page_total * 100 if page_total else 100
                     log.info(
-                        "Pages progress: %d/%d sites (%.1f%%) | pages_fetched=%d new_pages=%d",
-                        completed, page_total, pct, pages_so_far, new_pages_so_far,
+                        "Pages progress: %d/%d sites (%.1f%%) | skipped=%d pages_fetched=%d new_pages=%d",
+                        completed, page_total, pct, pages_skipped_so_far, pages_so_far, new_pages_so_far,
                     )
             pages_fetched_total = sum(f for _, f, _ in page_results)
             new_pages_total = sum(n for _, _, n in page_results)
@@ -906,7 +927,12 @@ def main() -> None:
     )
 
     crawl_parser = subparsers.add_parser("crawl", help="Fetch feeds and update the database")
-    crawl_parser.add_argument("--feeds-url", default=DEFAULT_FEEDS_URL, help="URL of the newline-delimited feed list")
+    crawl_parser.add_argument(
+        "--feeds-url",
+        default=str(DEFAULT_INDEX_PATH),
+        help="URL or local file of the newline-delimited feed/site list "
+             f"(default: {DEFAULT_INDEX_PATH}, generated by `cottagecrawl seed`)",
+    )
     crawl_parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database file")
     crawl_parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, help="Max concurrent feed fetches")
     crawl_parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-feed HTTP timeout in seconds")
@@ -933,6 +959,13 @@ def main() -> None:
     crawl_parser.add_argument("--no-html", action="store_true", help="Don't store raw page HTML, only extracted text")
     crawl_parser.add_argument("--ignore-robots", action="store_true", help="Don't respect robots.txt (not recommended)")
     crawl_parser.add_argument("--page-crawl-delay", type=float, default=DEFAULT_PAGE_CRAWL_DELAY, help="Delay in seconds between requests to the same site")
+    crawl_parser.add_argument(
+        "--page-recheck-hours",
+        type=float,
+        default=DEFAULT_PAGE_RECHECK_HOURS,
+        help="Skip re-crawling a site's pages if they were checked more recently than this many "
+             "hours ago (default ~monthly; 0 disables skipping and always re-crawls)",
+    )
 
     pages_parser = subparsers.add_parser(
         "pages", help="Crawl the full site (same-domain pages) behind each feed and store page content"
@@ -946,6 +979,13 @@ def main() -> None:
     pages_parser.add_argument("--no-html", action="store_true", help="Don't store raw page HTML, only extracted text")
     pages_parser.add_argument("--ignore-robots", action="store_true", help="Don't respect robots.txt (not recommended)")
     pages_parser.add_argument("--crawl-delay", type=float, default=DEFAULT_PAGE_CRAWL_DELAY, help="Delay in seconds between requests to the same site")
+    pages_parser.add_argument(
+        "--recheck-hours",
+        type=float,
+        default=DEFAULT_PAGE_RECHECK_HOURS,
+        help="Skip re-crawling a site's pages if checked more recently than this many hours ago "
+             "(default ~monthly; 0 disables skipping and always re-crawls)",
+    )
 
     status_parser = subparsers.add_parser("status", help="Show database stats and last-run summary")
     status_parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database file")
@@ -980,6 +1020,7 @@ def main() -> None:
                     not args.no_html,
                     not args.ignore_robots,
                     args.crawl_delay,
+                    args.recheck_hours,
                 )
             )
         except KeyboardInterrupt:
@@ -1003,6 +1044,7 @@ def main() -> None:
                 not args.no_html,
                 not args.ignore_robots,
                 args.page_crawl_delay,
+                args.page_recheck_hours,
             )
         )
     except KeyboardInterrupt:

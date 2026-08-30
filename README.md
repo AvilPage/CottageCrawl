@@ -40,10 +40,18 @@ repo on each run — no paid infra required.
   nownownow keeps only the first-seen URL for that domain, in source-file
   order) — use `--dedupe-by url` to disable and keep every distinct URL.
   Add a new source by adding a line to `sources.txt` — no code changes
-  needed. The resulting `index.txt` can be passed straight to
-  `cottagecrawl crawl --feeds-url index.txt` (or `cottagecrawl pages`,
-  since entries that aren't real feeds still get recorded and can be
-  full-site crawled by URL).
+  needed.
+- **`cottagecrawl crawl` reads `index.txt` by default** (the file generated
+  by `seed`) — run `seed` once before your first `crawl`. `--limit N`
+  deterministically takes the first N URLs in `index.txt`, in file order
+  (no rotation), so `--limit 1` always targets the same first site.
+- **Page crawls don't repeat within the recheck window.** Each site's
+  `pages_checked_at` is tracked separately from its feed's
+  `last_checked_at`; by default (`--page-recheck-hours`, ~monthly) a site
+  whose pages were already crawled recently is skipped entirely on
+  subsequent `crawl`/`pages` runs — so re-running `cottagecrawl crawl
+  --limit 1` repeatedly in the same month won't re-fetch that site's pages
+  (pass `--page-recheck-hours 0` to force a re-crawl every time).
 
 ## Setup
 
@@ -61,27 +69,27 @@ pip install -e .
 # or, with uv:
 uv tool install --editable .
 
-cottagecrawl crawl                                # uses defaults (data/cottage-crawl.db)
-cottagecrawl crawl --concurrency 60 --timeout 15
-cottagecrawl crawl --limit 10                     # crawls entries + full site pages for the first 10 sites
-cottagecrawl crawl --limit 10 --skip-pages        # feed entries only, no page crawl (old behavior)
-cottagecrawl crawl --force                        # re-run a full crawl even if this month's is done
-cottagecrawl status                               # show feed/entry/page counts, health, status by month
-cottagecrawl --version
-
-# Build index.txt by merging feed/site URLs from every source listed in
-# sources.txt (e.g. kagisearch/smallweb's smallweb.txt, nownownow.txt).
-# Auto-detects each source's shape: a plain newline list of URLs, or a
-# tab-separated table with a "url" column. Add more sources by adding a
-# line to sources.txt.
+# 1. Build index.txt from sources.txt (run once, or whenever you edit sources.txt)
 cottagecrawl seed                                        # reads sources.txt, writes index.txt
 cottagecrawl seed --sources-file sources.txt --output index.txt
 cottagecrawl seed --dedupe-by url                         # keep every URL, even if a domain repeats
-cottagecrawl crawl --feeds-url index.txt                 # crawl using the generated index
+
+# 2. Crawl -- reads index.txt by default
+cottagecrawl crawl                                # crawls every site in index.txt
+cottagecrawl crawl --concurrency 60 --timeout 15
+cottagecrawl crawl --limit 10                     # first 10 sites in index.txt: entries + full site pages
+cottagecrawl crawl --limit 1                      # always the same first site in index.txt
+cottagecrawl crawl --limit 10 --skip-pages        # feed entries only, no page crawl (old behavior)
+cottagecrawl crawl --force                        # re-run a full crawl even if this month's is done
+cottagecrawl crawl --feeds-url other-list.txt     # crawl a different list instead of index.txt
+cottagecrawl status                               # show feed/entry/page counts, health, status by month
+cottagecrawl --version
 
 # cottagecrawl crawl already does a full-site page crawl for every site it
-# processes (see above). Use `cottagecrawl pages` standalone when you want to
-# (re-)crawl pages for sites already in the database without re-fetching
+# processes (see above), and skips a site's pages if they were crawled
+# within --page-recheck-hours (default ~monthly), so repeated runs don't
+# re-fetch the same pages. Use `cottagecrawl pages` standalone when you want
+# to (re-)crawl pages for sites already in the database without re-fetching
 # feeds -- e.g. a backfill pass with different depth/page limits, or after
 # an earlier `--skip-pages` run.
 cottagecrawl pages --limit 10 --depth 1 --max-pages 5   # quick test run
@@ -94,7 +102,7 @@ You can also run it without installing, via `uv run`:
 
 ```bash
 uv run cottagecrawl seed
-uv run cottagecrawl crawl --feeds-url index.txt --limit 10
+uv run cottagecrawl crawl --limit 10
 uv run cottagecrawl pages --limit 10 --depth 1 --max-pages 5
 uv run cottagecrawl status
 ```
@@ -103,7 +111,8 @@ uv run cottagecrawl status
 
 - `feeds` — one row per feed URL: title, site link, last check/success time,
   last status, consecutive error count, ETag/Last-Modified for conditional
-  requests.
+  requests, and `pages_checked_at` (last time this site's full pages were
+  crawled -- checked against `--page-recheck-hours` to skip re-crawling).
 - `entries` — one row per post, deduplicated per feed by guid/link.
 - `pages` — one row per crawled site page: url, title, extracted text,
   raw HTML (unless `--no-html`), status code, link depth. Deduplicated per
