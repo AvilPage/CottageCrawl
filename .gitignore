@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 data/smallweb.db-wal
 data/smallweb.db-shm
+*.egg-info/
+build/
+dist/

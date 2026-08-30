@@ -21,10 +21,10 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -e .
 
       - name: Run crawler
-        run: python crawler.py --db data/cottage-crawl.db
+        run: cottagecrawl --db data/cottage-crawl.db
 
       - name: Commit updated database
         run: |

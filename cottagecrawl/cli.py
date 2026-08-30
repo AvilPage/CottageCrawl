@@ -10,7 +10,8 @@ re-run repeatedly: feeds and entries are upserted/deduplicated, so re-running
 only adds genuinely new posts and refreshes feed health stats.
 
 Usage:
-    python crawler.py [--feeds-url URL] [--db PATH] [--concurrency N] [--timeout SECONDS]
+    cottagecrawl [--feeds-url URL] [--db PATH] [--concurrency N] [--timeout SECONDS]
+                 [--limit N] [--recheck-hours HOURS]
 """
 from __future__ import annotations
 
@@ -27,10 +28,12 @@ import feedparser
 import httpx
 
 DEFAULT_FEEDS_URL = "https://raw.githubusercontent.com/kagisearch/smallweb/main/smallweb.txt"
-DEFAULT_DB_PATH = Path(__file__).parent / "data" / "cottage-crawl.db"
+DEFAULT_DB_PATH = Path("data") / "cottage-crawl.db"  # relative to the current working directory
 DEFAULT_CONCURRENCY = 40
 DEFAULT_TIMEOUT = 20.0
+DEFAULT_RECHECK_HOURS = 6.0  # skip re-fetching a feed checked more recently than this
 USER_AGENT = "cottage-crawl/1.0 (+https://github.com/kagisearch/smallweb; personal archive bot)"
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -84,6 +87,17 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def hours_since(iso_str: str | None) -> float:
+    """Return hours elapsed since iso_str, or infinity if unset/unparseable."""
+    if not iso_str:
+        return float("inf")
+    try:
+        then = datetime.fromisoformat(iso_str)
+    except ValueError:
+        return float("inf")
+    return (datetime.now(timezone.utc) - then).total_seconds() / 3600.0
+
+
 def init_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
@@ -122,14 +136,20 @@ async def process_feed(
     sem: asyncio.Semaphore,
     url: str,
     timeout: float,
+    recheck_hours: float = DEFAULT_RECHECK_HOURS,
 ) -> tuple[str, int]:
     """Fetch + parse one feed, store new entries. Returns (status, new_entry_count)."""
     async with sem:
         feed_id = upsert_feed_id(conn, url)
         conn.commit()
 
-        cur = conn.execute("SELECT etag, last_modified FROM feeds WHERE id = ?", (feed_id,))
-        etag, last_modified = cur.fetchone()
+        cur = conn.execute(
+            "SELECT etag, last_modified, last_checked_at FROM feeds WHERE id = ?", (feed_id,)
+        )
+        etag, last_modified, last_checked_at = cur.fetchone()
+
+        if recheck_hours > 0 and hours_since(last_checked_at) < recheck_hours:
+            return "skipped", 0
 
         headers = {"User-Agent": USER_AGENT}
         if etag:
@@ -206,7 +226,25 @@ async def process_feed(
         return status, new_count
 
 
-async def run(feeds_url: str, db_path: Path, concurrency: int, timeout: float) -> None:
+def sort_urls_by_staleness(conn: sqlite3.Connection, urls: list[str]) -> list[str]:
+    """Order urls so never-checked / least-recently-checked feeds come first.
+
+    This makes --limit rotate through the feed list across repeated runs
+    instead of always re-processing the same leading URLs.
+    """
+    rows = conn.execute("SELECT url, last_checked_at FROM feeds").fetchall()
+    checked_at = dict(rows)
+    return sorted(urls, key=lambda u: checked_at.get(u) or "")
+
+
+async def run(
+    feeds_url: str,
+    db_path: Path,
+    concurrency: int,
+    timeout: float,
+    limit: int | None = None,
+    recheck_hours: float = DEFAULT_RECHECK_HOURS,
+) -> None:
     conn = init_db(db_path)
     started_at = now_iso()
     run_cur = conn.execute(
@@ -218,18 +256,37 @@ async def run(feeds_url: str, db_path: Path, concurrency: int, timeout: float) -
     async with httpx.AsyncClient(http2=False) as client:
         log.info("Fetching feed list from %s", feeds_url)
         urls = await fetch_feed_list(client, feeds_url)
+        if limit is not None:
+            urls = sort_urls_by_staleness(conn, urls)[:limit]
         log.info("Loaded %d feed URLs", len(urls))
 
         sem = asyncio.Semaphore(concurrency)
         t0 = time.monotonic()
-        results = await asyncio.gather(
-            *(process_feed(client, conn, sem, url, timeout) for url in urls),
-            return_exceptions=False,
-        )
+        total = len(urls)
+        results: list[tuple[str, int]] = []
+        tasks = [
+            asyncio.create_task(process_feed(client, conn, sem, url, timeout, recheck_hours))
+            for url in urls
+        ]
+        log_every = max(1, total // 100) if total else 1  # ~100 progress lines max
+        for completed, task in enumerate(asyncio.as_completed(tasks), start=1):
+            result = await task
+            results.append(result)
+            if completed % log_every == 0 or completed == total:
+                ok_so_far = sum(1 for status, _ in results if status == "ok")
+                skipped_so_far = sum(1 for status, _ in results if status == "skipped")
+                failed_so_far = completed - ok_so_far - skipped_so_far
+                new_so_far = sum(n for _, n in results)
+                pct = completed / total * 100 if total else 100
+                log.info(
+                    "Progress: %d/%d feeds (%.1f%%) | ok=%d skipped=%d failed=%d new_entries=%d",
+                    completed, total, pct, ok_so_far, skipped_so_far, failed_so_far, new_so_far,
+                )
         elapsed = time.monotonic() - t0
 
     ok = sum(1 for status, _ in results if status == "ok")
-    failed = len(results) - ok
+    skipped = sum(1 for status, _ in results if status == "skipped")
+    failed = len(results) - ok - skipped
     new_entries = sum(n for _, n in results)
 
     conn.execute(
@@ -241,21 +298,31 @@ async def run(feeds_url: str, db_path: Path, concurrency: int, timeout: float) -
     conn.close()
 
     log.info(
-        "Done in %.1fs: %d feeds total, %d ok, %d failed, %d new entries",
-        elapsed, len(urls), ok, failed, new_entries,
+        "Done in %.1fs: %d feeds total, %d ok, %d skipped, %d failed, %d new entries",
+        elapsed, len(urls), ok, skipped, failed, new_entries,
     )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    from cottagecrawl import __version__
+
+    parser = argparse.ArgumentParser(prog="cottagecrawl", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"cottagecrawl {__version__}")
     parser.add_argument("--feeds-url", default=DEFAULT_FEEDS_URL, help="URL of the newline-delimited feed list")
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database file")
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, help="Max concurrent feed fetches")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-feed HTTP timeout in seconds")
+    parser.add_argument("--limit", type=int, default=None, help="Only process N feeds, prioritizing least-recently-checked (for testing)")
+    parser.add_argument(
+        "--recheck-hours",
+        type=float,
+        default=DEFAULT_RECHECK_HOURS,
+        help="Skip feeds checked more recently than this many hours ago (0 disables skipping)",
+    )
     args = parser.parse_args()
 
     try:
-        asyncio.run(run(args.feeds_url, Path(args.db), args.concurrency, args.timeout))
+        asyncio.run(run(args.feeds_url, Path(args.db), args.concurrency, args.timeout, args.limit, args.recheck_hours))
     except KeyboardInterrupt:
         sys.exit(130)
 

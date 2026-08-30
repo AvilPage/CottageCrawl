@@ -7,12 +7,13 @@ repo on each run — no paid infra required.
 
 ## How it works
 
-- **`crawler.py`** downloads `smallweb.txt` (the feed list), polls every feed
-  concurrently (async `httpx` + `feedparser`), and upserts new entries into
-  `data/cottage-crawl.db`. Re-running is idempotent: already-seen entries
-  (deduped by feed + guid/link) are skipped, and per-feed health
-  (last status, consecutive errors, ETag/Last-Modified) is tracked so future
-  runs can use conditional GETs and skip persistently-dead feeds if desired.
+- **`cottagecrawl`** (installed from this repo) downloads `smallweb.txt` (the
+  feed list), polls every feed concurrently (async `httpx` + `feedparser`),
+  and upserts new entries into `data/cottage-crawl.db`. Re-running is
+  idempotent: already-seen entries (deduped by feed + guid/link) are
+  skipped, and per-feed health (last status, consecutive errors,
+  ETag/Last-Modified) is tracked so future runs use conditional GETs and
+  skip feeds checked too recently (`--recheck-hours`, default 6h).
 - **`.github/workflows/crawl.yml`** runs the script on the 1st of every month
   via GitHub Actions cron, then commits the updated `data/cottage-crawl.db` back
   to the repository. On a **public** GitHub repo, Actions minutes are free
@@ -29,9 +30,21 @@ repo on each run — no paid infra required.
 ## Local usage
 
 ```bash
-pip install -r requirements.txt
-python crawler.py                      # uses defaults (data/cottage-crawl.db)
-python crawler.py --concurrency 60 --timeout 15
+# Install as a CLI (editable install picks up local changes)
+pip install -e .
+# or, with uv:
+uv tool install --editable .
+
+cottagecrawl                                # uses defaults (data/cottage-crawl.db)
+cottagecrawl --concurrency 60 --timeout 15
+cottagecrawl --limit 10                     # quick test run against a handful of feeds
+cottagecrawl --version
+```
+
+You can also run it without installing, via `uv run`:
+
+```bash
+uv run cottagecrawl --limit 10
 ```
 
 ## Database schema
