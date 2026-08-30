@@ -1,0 +1,10 @@
+# Sources merged by `cottagecrawl seed` into index.txt.
+# One source URL per line. Blank lines and lines starting with # are ignored.
+#
+# Each source is auto-detected as either:
+#   - a plain newline-delimited list of URLs (one per line), or
+#   - a tab-separated table with a header row containing a "url" column
+#     (e.g. nownownow.txt) -- only that column is extracted.
+
+https://raw.githubusercontent.com/kagisearch/smallweb/main/smallweb.txt
+https://nownownow.com/nownownow.txt

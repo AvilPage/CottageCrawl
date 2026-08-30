@@ -23,6 +23,13 @@ repo on each run — no paid infra required.
   via GitHub Actions cron, then commits the updated `data/cottage-crawl.db` back
   to the repository. On a **public** GitHub repo, Actions minutes are free
   and unlimited, so this costs nothing to run indefinitely.
+- **`cottagecrawl seed`** builds `index.txt` by fetching every source listed
+  in `sources.txt` (one URL per line, e.g. smallweb's raw feed list or
+  nownownow.txt) and merging/deduplicating the URLs found in each. Add a new
+  source by adding a line to `sources.txt` — no code changes needed. The
+  resulting `index.txt` can be passed straight to `cottagecrawl crawl
+  --feeds-url index.txt` (or `cottagecrawl pages`, since entries that aren't
+  real feeds still get recorded and can be full-site crawled by URL).
 
 ## Setup
 
@@ -47,6 +54,15 @@ cottagecrawl crawl --force                        # re-run a full crawl even if 
 cottagecrawl status                               # show feed/entry counts, health, status by month
 cottagecrawl --version
 
+# Build index.txt by merging feed/site URLs from every source listed in
+# sources.txt (e.g. kagisearch/smallweb's smallweb.txt, nownownow.txt).
+# Auto-detects each source's shape: a plain newline list of URLs, or a
+# tab-separated table with a "url" column. Add more sources by adding a
+# line to sources.txt.
+cottagecrawl seed                                        # reads sources.txt, writes index.txt
+cottagecrawl seed --sources-file sources.txt --output index.txt
+cottagecrawl crawl --feeds-url index.txt                 # crawl using the generated index
+
 # Crawl the full site behind each feed (not just RSS entries): follows
 # same-domain links from each site's homepage, respects robots.txt, and
 # stores raw HTML + extracted readable text per page.
@@ -59,7 +75,8 @@ cottagecrawl pages --ignore-robots                       # not recommended
 You can also run it without installing, via `uv run`:
 
 ```bash
-uv run cottagecrawl crawl --limit 10
+uv run cottagecrawl seed
+uv run cottagecrawl crawl --feeds-url index.txt --limit 10
 uv run cottagecrawl pages --limit 10 --depth 1 --max-pages 5
 uv run cottagecrawl status
 ```
