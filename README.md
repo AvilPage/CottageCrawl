@@ -1,0 +1,70 @@
+# Cottage Crawl
+
+Free, monthly crawler for the [kagisearch/smallweb](https://github.com/kagisearch/smallweb)
+feed list (~27k personal blog RSS/Atom feeds). Fetches every feed, stores new
+posts in a local SQLite database, and re-commits the database back to the
+repo on each run — no paid infra required.
+
+## How it works
+
+- **`crawler.py`** downloads `smallweb.txt` (the feed list), polls every feed
+  concurrently (async `httpx` + `feedparser`), and upserts new entries into
+  `data/cottage-crawl.db`. Re-running is idempotent: already-seen entries
+  (deduped by feed + guid/link) are skipped, and per-feed health
+  (last status, consecutive errors, ETag/Last-Modified) is tracked so future
+  runs can use conditional GETs and skip persistently-dead feeds if desired.
+- **`.github/workflows/crawl.yml`** runs the script on the 1st of every month
+  via GitHub Actions cron, then commits the updated `data/cottage-crawl.db` back
+  to the repository. On a **public** GitHub repo, Actions minutes are free
+  and unlimited, so this costs nothing to run indefinitely.
+
+## Setup
+
+1. Push this directory to a new **public** GitHub repository (public repos
+   get unlimited free Actions minutes; private repos get 2,000 free
+   min/month, which is also enough for one monthly run).
+2. That's it — the workflow runs automatically monthly. You can also trigger
+   it manually from the Actions tab (`workflow_dispatch`).
+
+## Local usage
+
+```bash
+pip install -r requirements.txt
+python crawler.py                      # uses defaults (data/cottage-crawl.db)
+python crawler.py --concurrency 60 --timeout 15
+```
+
+## Database schema
+
+- `feeds` — one row per feed URL: title, site link, last check/success time,
+  last status, consecutive error count, ETag/Last-Modified for conditional
+  requests.
+- `entries` — one row per post, deduplicated per feed by guid/link.
+- `runs` — one row per crawl run: totals, successes, failures, new entries.
+
+Query examples:
+
+```sql
+-- Newest posts across the whole smallweb, most recent first
+SELECT f.title AS blog, e.title, e.link, e.published
+FROM entries e JOIN feeds f ON f.id = e.feed_id
+ORDER BY e.fetched_at DESC LIMIT 50;
+
+-- Feeds that are consistently failing (candidates to drop)
+SELECT url, last_status, consecutive_errors
+FROM feeds WHERE consecutive_errors >= 3
+ORDER BY consecutive_errors DESC;
+```
+
+## Scaling / cost notes
+
+- ~27k feeds at concurrency 40 typically finishes well within GitHub Actions'
+  6-hour job limit.
+- SQLite committed to git works fine while the DB stays in the tens-to-low-
+  hundreds of MB. If it grows much larger, switch the "Commit updated
+  database" step to instead upload `data/cottage-crawl.db` to a free object store
+  (Cloudflare R2 or Backblaze B2, both 10GB free) via their CLI/API instead
+  of `git push`.
+- Want continuous polling + a reading UI instead of a monthly batch job?
+  Self-host [Miniflux](https://miniflux.app/) (open source, free) on an
+  Oracle Cloud Free Tier VM and import `smallweb.txt` as an OPML feed list.

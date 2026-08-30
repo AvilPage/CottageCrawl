@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""
+Cottage Crawl
+----------------
+Fetches the feed list from kagisearch/smallweb (smallweb.txt), polls every
+RSS/Atom feed concurrently, and stores new entries in a local SQLite database.
+
+Designed to be run on a schedule (e.g. monthly via GitHub Actions). Safe to
+re-run repeatedly: feeds and entries are upserted/deduplicated, so re-running
+only adds genuinely new posts and refreshes feed health stats.
+
+Usage:
+    python crawler.py [--feeds-url URL] [--db PATH] [--concurrency N] [--timeout SECONDS]
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import feedparser
+import httpx
+
+DEFAULT_FEEDS_URL = "https://raw.githubusercontent.com/kagisearch/smallweb/main/smallweb.txt"
+DEFAULT_DB_PATH = Path(__file__).parent / "data" / "cottage-crawl.db"
+DEFAULT_CONCURRENCY = 40
+DEFAULT_TIMEOUT = 20.0
+USER_AGENT = "cottage-crawl/1.0 (+https://github.com/kagisearch/smallweb; personal archive bot)"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("cottage-crawl")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS feeds (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    url             TEXT UNIQUE NOT NULL,
+    title           TEXT,
+    site_link       TEXT,
+    last_checked_at TEXT,
+    last_success_at TEXT,
+    last_status     TEXT,       -- 'ok', 'http_error', 'parse_error', 'timeout', 'connection_error'
+    consecutive_errors INTEGER NOT NULL DEFAULT 0,
+    etag            TEXT,
+    last_modified   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS entries (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    feed_id     INTEGER NOT NULL REFERENCES feeds(id),
+    guid        TEXT NOT NULL,
+    title       TEXT,
+    link        TEXT,
+    published   TEXT,
+    summary     TEXT,
+    fetched_at  TEXT NOT NULL,
+    UNIQUE(feed_id, guid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_entries_feed ON entries(feed_id);
+CREATE INDEX IF NOT EXISTS idx_entries_published ON entries(published);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at      TEXT NOT NULL,
+    finished_at     TEXT,
+    feeds_total     INTEGER,
+    feeds_ok        INTEGER,
+    feeds_failed    INTEGER,
+    new_entries     INTEGER
+);
+"""
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def init_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return conn
+
+
+async def fetch_feed_list(client: httpx.AsyncClient, feeds_url: str) -> list[str]:
+    resp = await client.get(feeds_url, timeout=30.0)
+    resp.raise_for_status()
+    urls = [line.strip() for line in resp.text.splitlines() if line.strip() and not line.startswith("#")]
+    # de-duplicate while preserving order
+    seen = set()
+    deduped = []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            deduped.append(u)
+    return deduped
+
+
+def upsert_feed_id(conn: sqlite3.Connection, url: str) -> int:
+    cur = conn.execute("SELECT id FROM feeds WHERE url = ?", (url,))
+    row = cur.fetchone()
+    if row:
+        return row[0]
+    cur = conn.execute("INSERT INTO feeds (url) VALUES (?)", (url,))
+    return cur.lastrowid
+
+
+async def process_feed(
+    client: httpx.AsyncClient,
+    conn: sqlite3.Connection,
+    sem: asyncio.Semaphore,
+    url: str,
+    timeout: float,
+) -> tuple[str, int]:
+    """Fetch + parse one feed, store new entries. Returns (status, new_entry_count)."""
+    async with sem:
+        feed_id = upsert_feed_id(conn, url)
+        conn.commit()
+
+        cur = conn.execute("SELECT etag, last_modified FROM feeds WHERE id = ?", (feed_id,))
+        etag, last_modified = cur.fetchone()
+
+        headers = {"User-Agent": USER_AGENT}
+        if etag:
+            headers["If-None-Match"] = etag
+        if last_modified:
+            headers["If-Modified-Since"] = last_modified
+
+        status = "ok"
+        new_count = 0
+        try:
+            resp = await client.get(url, headers=headers, timeout=timeout, follow_redirects=True)
+            if resp.status_code == 304:
+                status = "ok"  # not modified, nothing new
+            elif resp.status_code >= 400:
+                status = "http_error"
+            else:
+                parsed = feedparser.parse(resp.content)
+                if parsed.bozo and not parsed.entries:
+                    status = "parse_error"
+                else:
+                    feed_title = parsed.feed.get("title")
+                    site_link = parsed.feed.get("link")
+                    conn.execute(
+                        "UPDATE feeds SET title = COALESCE(?, title), site_link = COALESCE(?, site_link), "
+                        "etag = ?, last_modified = ? WHERE id = ?",
+                        (feed_title, site_link, resp.headers.get("ETag"), resp.headers.get("Last-Modified"), feed_id),
+                    )
+                    fetched_at = now_iso()
+                    for entry in parsed.entries:
+                        guid = entry.get("id") or entry.get("link") or entry.get("title")
+                        if not guid:
+                            continue
+                        published = entry.get("published") or entry.get("updated")
+                        try:
+                            cur = conn.execute(
+                                "INSERT INTO entries (feed_id, guid, title, link, published, summary, fetched_at) "
+                                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                (
+                                    feed_id,
+                                    guid,
+                                    entry.get("title"),
+                                    entry.get("link"),
+                                    published,
+                                    entry.get("summary"),
+                                    fetched_at,
+                                ),
+                            )
+                            if cur.rowcount:
+                                new_count += 1
+                        except sqlite3.IntegrityError:
+                            pass  # already have this entry
+        except httpx.TimeoutException:
+            status = "timeout"
+        except httpx.HTTPError:
+            status = "connection_error"
+        except Exception:  # noqa: BLE001 - keep crawling regardless of per-feed failure
+            log.exception("Unexpected error processing %s", url)
+            status = "parse_error"
+
+        checked_at = now_iso()
+        if status == "ok":
+            conn.execute(
+                "UPDATE feeds SET last_checked_at = ?, last_success_at = ?, last_status = ?, "
+                "consecutive_errors = 0 WHERE id = ?",
+                (checked_at, checked_at, status, feed_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE feeds SET last_checked_at = ?, last_status = ?, "
+                "consecutive_errors = consecutive_errors + 1 WHERE id = ?",
+                (checked_at, status, feed_id),
+            )
+        conn.commit()
+        return status, new_count
+
+
+async def run(feeds_url: str, db_path: Path, concurrency: int, timeout: float) -> None:
+    conn = init_db(db_path)
+    started_at = now_iso()
+    run_cur = conn.execute(
+        "INSERT INTO runs (started_at) VALUES (?)", (started_at,)
+    )
+    run_id = run_cur.lastrowid
+    conn.commit()
+
+    async with httpx.AsyncClient(http2=False) as client:
+        log.info("Fetching feed list from %s", feeds_url)
+        urls = await fetch_feed_list(client, feeds_url)
+        log.info("Loaded %d feed URLs", len(urls))
+
+        sem = asyncio.Semaphore(concurrency)
+        t0 = time.monotonic()
+        results = await asyncio.gather(
+            *(process_feed(client, conn, sem, url, timeout) for url in urls),
+            return_exceptions=False,
+        )
+        elapsed = time.monotonic() - t0
+
+    ok = sum(1 for status, _ in results if status == "ok")
+    failed = len(results) - ok
+    new_entries = sum(n for _, n in results)
+
+    conn.execute(
+        "UPDATE runs SET finished_at = ?, feeds_total = ?, feeds_ok = ?, feeds_failed = ?, new_entries = ? "
+        "WHERE id = ?",
+        (now_iso(), len(urls), ok, failed, new_entries, run_id),
+    )
+    conn.commit()
+    conn.close()
+
+    log.info(
+        "Done in %.1fs: %d feeds total, %d ok, %d failed, %d new entries",
+        elapsed, len(urls), ok, failed, new_entries,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--feeds-url", default=DEFAULT_FEEDS_URL, help="URL of the newline-delimited feed list")
+    parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database file")
+    parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, help="Max concurrent feed fetches")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-feed HTTP timeout in seconds")
+    args = parser.parse_args()
+
+    try:
+        asyncio.run(run(args.feeds_url, Path(args.db), args.concurrency, args.timeout))
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

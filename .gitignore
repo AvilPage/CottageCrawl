@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.venv/
+data/smallweb.db-wal
+data/smallweb.db-shm
