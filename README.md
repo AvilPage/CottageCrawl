@@ -25,11 +25,16 @@ repo on each run — no paid infra required.
   and unlimited, so this costs nothing to run indefinitely.
 - **`cottagecrawl seed`** builds `index.txt` by fetching every source listed
   in `sources.txt` (one URL per line, e.g. smallweb's raw feed list or
-  nownownow.txt) and merging/deduplicating the URLs found in each. Add a new
-  source by adding a line to `sources.txt` — no code changes needed. The
-  resulting `index.txt` can be passed straight to `cottagecrawl crawl
-  --feeds-url index.txt` (or `cottagecrawl pages`, since entries that aren't
-  real feeds still get recorded and can be full-site crawled by URL).
+  nownownow.txt) and merging/deduplicating the URLs found in each. By
+  default it also collapses duplicate domains across sources (e.g. a blog
+  listed both as its RSS feed in smallweb and its `/now` page in
+  nownownow keeps only the first-seen URL for that domain, in source-file
+  order) — use `--dedupe-by url` to disable and keep every distinct URL.
+  Add a new source by adding a line to `sources.txt` — no code changes
+  needed. The resulting `index.txt` can be passed straight to
+  `cottagecrawl crawl --feeds-url index.txt` (or `cottagecrawl pages`,
+  since entries that aren't real feeds still get recorded and can be
+  full-site crawled by URL).
 
 ## Setup
 
@@ -61,6 +66,7 @@ cottagecrawl --version
 # line to sources.txt.
 cottagecrawl seed                                        # reads sources.txt, writes index.txt
 cottagecrawl seed --sources-file sources.txt --output index.txt
+cottagecrawl seed --dedupe-by url                         # keep every URL, even if a domain repeats
 cottagecrawl crawl --feeds-url index.txt                 # crawl using the generated index
 
 # Crawl the full site behind each feed (not just RSS entries): follows
