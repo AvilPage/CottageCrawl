@@ -74,6 +74,8 @@ CREATE INDEX IF NOT EXISTS idx_entries_published ON entries(published);
 
 CREATE TABLE IF NOT EXISTS runs (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    month           TEXT,        -- 'YYYY-MM', the crawl period this run belongs to
+    limited         INTEGER NOT NULL DEFAULT 0,  -- 1 if run with --limit (doesn't count as the month's full crawl)
     started_at      TEXT NOT NULL,
     finished_at     TEXT,
     feeds_total     INTEGER,
@@ -86,6 +88,11 @@ CREATE TABLE IF NOT EXISTS runs (
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def current_month() -> str:
+    """Current crawl period identifier, e.g. '2026-08'."""
+    return datetime.now(timezone.utc).strftime("%Y-%m")
 
 
 def hours_since(iso_str: str | None) -> float:
@@ -104,6 +111,15 @@ def init_db(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.executescript(SCHEMA)
+    # Migrate older databases created before the `month` column existed.
+    existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    if "month" not in existing_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN month TEXT")
+        conn.execute(
+            "UPDATE runs SET month = substr(started_at, 1, 7) WHERE month IS NULL"
+        )
+    if "limited" not in existing_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN limited INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     return conn
 
@@ -245,11 +261,31 @@ async def run(
     timeout: float,
     limit: int | None = None,
     recheck_hours: float = DEFAULT_RECHECK_HOURS,
+    force: bool = False,
 ) -> None:
     conn = init_db(db_path)
+    month = current_month()
+    is_limited = limit is not None
+
+    existing = conn.execute(
+        "SELECT id, started_at, finished_at FROM runs "
+        "WHERE month = ? AND limited = 0 AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (month,),
+    ).fetchone()
+    if existing and not force and not is_limited:
+        _, prior_started_at, prior_finished_at = existing
+        log.info(
+            "Already completed a full crawl for %s (started %s, finished %s). "
+            "Use --force to run again this month.",
+            month, prior_started_at, prior_finished_at,
+        )
+        conn.close()
+        return
+
     started_at = now_iso()
     run_cur = conn.execute(
-        "INSERT INTO runs (started_at) VALUES (?)", (started_at,)
+        "INSERT INTO runs (month, limited, started_at) VALUES (?, ?, ?)",
+        (month, int(is_limited), started_at),
     )
     run_id = run_cur.lastrowid
     conn.commit()
@@ -325,11 +361,6 @@ def cmd_status(db_path: Path) -> None:
             "WHERE consecutive_errors >= 3 ORDER BY consecutive_errors DESC LIMIT 10"
         ).fetchall()
 
-        last_run = conn.execute(
-            "SELECT started_at, finished_at, feeds_total, feeds_ok, feeds_failed, new_entries "
-            "FROM runs ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-
         db_size_mb = db_path.stat().st_size / (1024 * 1024)
 
         print(f"Database: {db_path} ({db_size_mb:.1f} MB)")
@@ -346,17 +377,33 @@ def cmd_status(db_path: Path) -> None:
             for url, status, errors in failing_rows:
                 print(f"  {errors:>3} errors  {status:<16} {url}")
 
+        monthly_rows = conn.execute(
+            "SELECT month, limited, started_at, finished_at, feeds_total, feeds_ok, feeds_failed, new_entries "
+            "FROM runs WHERE month IS NOT NULL ORDER BY month DESC, id DESC"
+        ).fetchall()
+
         print()
-        if last_run:
-            started_at, finished_at, r_total, r_ok, r_failed, r_new = last_run
-            state = "finished" if finished_at else "in progress / interrupted"
-            print(f"Last run ({state}):")
-            print(f"  started:  {started_at}")
-            print(f"  finished: {finished_at or '-'}")
-            print(f"  feeds:    total={r_total} ok={r_ok} failed={r_failed}")
-            print(f"  new entries: {r_new}")
+        print("Crawl status by month:")
+        if not monthly_rows:
+            print("  No runs recorded yet.")
         else:
-            print("No runs recorded yet.")
+            seen_months: set[str] = set()
+            for month, limited, started_at, finished_at, r_total, r_ok, r_failed, r_new in monthly_rows:
+                # Only show the latest full crawl per month as the headline row,
+                # plus a note about test/--limit runs in that same month.
+                if month in seen_months:
+                    continue
+                if limited:
+                    continue
+                seen_months.add(month)
+                state = "done" if finished_at else "in progress / interrupted"
+                print(
+                    f"  {month}  [{state:<24}] feeds: total={r_total} ok={r_ok} failed={r_failed}"
+                    f"  new_entries={r_new}  (started {started_at}, finished {finished_at or '-'})"
+                )
+            this_month = current_month()
+            if this_month not in seen_months:
+                print(f"  {this_month}  [not yet crawled          ] run `cottagecrawl crawl` to fill this month")
     finally:
         conn.close()
 
@@ -380,6 +427,11 @@ def main() -> None:
         default=DEFAULT_RECHECK_HOURS,
         help="Skip feeds checked more recently than this many hours ago (0 disables skipping)",
     )
+    crawl_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Run a full crawl even if one already completed this month",
+    )
 
     status_parser = subparsers.add_parser("status", help="Show database stats and last-run summary")
     status_parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database file")
@@ -395,7 +447,17 @@ def main() -> None:
         return
 
     try:
-        asyncio.run(run(args.feeds_url, Path(args.db), args.concurrency, args.timeout, args.limit, args.recheck_hours))
+        asyncio.run(
+            run(
+                args.feeds_url,
+                Path(args.db),
+                args.concurrency,
+                args.timeout,
+                args.limit,
+                args.recheck_hours,
+                args.force,
+            )
+        )
     except KeyboardInterrupt:
         sys.exit(130)
 

@@ -14,6 +14,11 @@ repo on each run — no paid infra required.
   skipped, and per-feed health (last status, consecutive errors,
   ETag/Last-Modified) is tracked so future runs use conditional GETs and
   skip feeds checked too recently (`--recheck-hours`, default 6h).
+- **One full crawl per calendar month**: `cottagecrawl crawl` records which
+  month (`YYYY-MM`) each run belongs to and refuses to start a second full
+  crawl in the same month (pass `--force` to override). Runs made with
+  `--limit` (for testing) don't count against this — only unlimited, full
+  crawls do. `cottagecrawl status` shows the crawl history/status per month.
 - **`.github/workflows/crawl.yml`** runs the script on the 1st of every month
   via GitHub Actions cron, then commits the updated `data/cottage-crawl.db` back
   to the repository. On a **public** GitHub repo, Actions minutes are free
@@ -38,7 +43,8 @@ uv tool install --editable .
 cottagecrawl crawl                                # uses defaults (data/cottage-crawl.db)
 cottagecrawl crawl --concurrency 60 --timeout 15
 cottagecrawl crawl --limit 10                     # quick test run against a handful of feeds
-cottagecrawl status                               # show feed/entry counts, health, last run
+cottagecrawl crawl --force                        # re-run a full crawl even if this month's is done
+cottagecrawl status                               # show feed/entry counts, health, status by month
 cottagecrawl --version
 ```
 
@@ -55,7 +61,8 @@ uv run cottagecrawl status
   last status, consecutive error count, ETag/Last-Modified for conditional
   requests.
 - `entries` — one row per post, deduplicated per feed by guid/link.
-- `runs` — one row per crawl run: totals, successes, failures, new entries.
+- `runs` — one row per crawl run: month (`YYYY-MM`), whether it was a limited
+  test run, totals, successes, failures, new entries.
 
 Query examples:
 
