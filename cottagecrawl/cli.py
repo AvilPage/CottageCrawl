@@ -4,14 +4,19 @@ Cottage Crawl
 ----------------
 Fetches the feed list from kagisearch/smallweb (smallweb.txt), polls every
 RSS/Atom feed concurrently, and stores new entries in a local SQLite database.
+Also crawls the full site behind each feed (same-domain pages, depth-limited)
+and stores raw HTML + extracted readable text for every page.
 
 Designed to be run on a schedule (e.g. monthly via GitHub Actions). Safe to
-re-run repeatedly: feeds and entries are upserted/deduplicated, so re-running
-only adds genuinely new posts and refreshes feed health stats.
+re-run repeatedly: feeds, entries, and pages are upserted/deduplicated, so
+re-running only adds genuinely new posts/pages and refreshes health stats.
 
 Usage:
+    cottagecrawl seed [--sources-file PATH] [--output PATH] [--dedupe-by {domain,url}]
     cottagecrawl crawl [--feeds-url URL] [--db PATH] [--concurrency N] [--timeout SECONDS]
-                       [--limit N] [--recheck-hours HOURS]
+                       [--limit N] [--recheck-hours HOURS] [--skip-pages]
+                       [--depth N] [--max-pages-per-site N] [--no-html] [--ignore-robots]
+    cottagecrawl pages [--db PATH] [--depth N] [--max-pages N] [--limit N]
     cottagecrawl status [--db PATH]
 """
 from __future__ import annotations
@@ -112,7 +117,9 @@ CREATE TABLE IF NOT EXISTS runs (
     feeds_total     INTEGER,
     feeds_ok        INTEGER,
     feeds_failed    INTEGER,
-    new_entries     INTEGER
+    new_entries     INTEGER,
+    pages_fetched   INTEGER,     -- total site pages fetched this run (0 if --skip-pages)
+    new_pages       INTEGER      -- newly-seen site pages this run
 );
 """
 
@@ -151,6 +158,10 @@ def init_db(db_path: Path) -> sqlite3.Connection:
         )
     if "limited" not in existing_cols:
         conn.execute("ALTER TABLE runs ADD COLUMN limited INTEGER NOT NULL DEFAULT 0")
+    if "pages_fetched" not in existing_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN pages_fetched INTEGER")
+    if "new_pages" not in existing_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN new_pages INTEGER")
     conn.commit()
     return conn
 
@@ -317,8 +328,8 @@ async def process_feed(
     url: str,
     timeout: float,
     recheck_hours: float = DEFAULT_RECHECK_HOURS,
-) -> tuple[str, int]:
-    """Fetch + parse one feed, store new entries. Returns (status, new_entry_count)."""
+) -> tuple[str, int, int]:
+    """Fetch + parse one feed, store new entries. Returns (status, new_entry_count, feed_id)."""
     async with sem:
         feed_id = upsert_feed_id(conn, url)
         conn.commit()
@@ -329,7 +340,7 @@ async def process_feed(
         etag, last_modified, last_checked_at = cur.fetchone()
 
         if recheck_hours > 0 and hours_since(last_checked_at) < recheck_hours:
-            return "skipped", 0
+            return "skipped", 0, feed_id
 
         headers = {"User-Agent": USER_AGENT}
         if etag:
@@ -403,7 +414,7 @@ async def process_feed(
                 (checked_at, status, feed_id),
             )
         conn.commit()
-        return status, new_count
+        return status, new_count, feed_id
 
 
 def sort_urls_by_staleness(conn: sqlite3.Connection, urls: list[str]) -> list[str]:
@@ -668,6 +679,13 @@ async def run(
     limit: int | None = None,
     recheck_hours: float = DEFAULT_RECHECK_HOURS,
     force: bool = False,
+    skip_pages: bool = False,
+    page_concurrency: int = DEFAULT_PAGE_CONCURRENCY,
+    page_depth: int = DEFAULT_PAGE_DEPTH,
+    max_pages_per_site: int = DEFAULT_MAX_PAGES_PER_SITE,
+    store_html: bool = True,
+    respect_robots: bool = True,
+    page_crawl_delay: float = DEFAULT_PAGE_CRAWL_DELAY,
 ) -> None:
     conn = init_db(db_path)
     month = current_month()
@@ -706,7 +724,7 @@ async def run(
         sem = asyncio.Semaphore(concurrency)
         t0 = time.monotonic()
         total = len(urls)
-        results: list[tuple[str, int]] = []
+        results: list[tuple[str, int, int]] = []
         tasks = [
             asyncio.create_task(process_feed(client, conn, sem, url, timeout, recheck_hours))
             for url in urls
@@ -716,33 +734,81 @@ async def run(
             result = await task
             results.append(result)
             if completed % log_every == 0 or completed == total:
-                ok_so_far = sum(1 for status, _ in results if status == "ok")
-                skipped_so_far = sum(1 for status, _ in results if status == "skipped")
+                ok_so_far = sum(1 for status, _, _ in results if status == "ok")
+                skipped_so_far = sum(1 for status, _, _ in results if status == "skipped")
                 failed_so_far = completed - ok_so_far - skipped_so_far
-                new_so_far = sum(n for _, n in results)
+                new_so_far = sum(n for _, n, _ in results)
                 pct = completed / total * 100 if total else 100
                 log.info(
                     "Progress: %d/%d feeds (%.1f%%) | ok=%d skipped=%d failed=%d new_entries=%d",
                     completed, total, pct, ok_so_far, skipped_so_far, failed_so_far, new_so_far,
                 )
+
+        ok = sum(1 for status, _, _ in results if status == "ok")
+        skipped = sum(1 for status, _, _ in results if status == "skipped")
+        failed = len(results) - ok - skipped
+        new_entries = sum(n for _, n, _ in results)
+
+        pages_fetched_total = 0
+        new_pages_total = 0
+        if not skip_pages:
+            # Full-site crawl of the exact same sites just processed above, so
+            # --limit scopes both the feed refresh and the page crawl together.
+            feed_ids = [feed_id for _, _, feed_id in results]
+            placeholders = ",".join("?" * len(feed_ids)) if feed_ids else ""
+            site_rows = (
+                conn.execute(
+                    f"SELECT id, COALESCE(site_link, url) FROM feeds WHERE id IN ({placeholders})",
+                    feed_ids,
+                ).fetchall()
+                if feed_ids
+                else []
+            )
+            log.info(
+                "Crawling full site pages for %d sites (depth=%d, max_pages_per_site=%d)",
+                len(site_rows), page_depth, max_pages_per_site,
+            )
+            robots = RobotsCache(client, USER_AGENT)
+            page_sem = asyncio.Semaphore(page_concurrency)
+            page_tasks = [
+                asyncio.create_task(
+                    process_site_pages(
+                        client, conn, robots, page_sem, feed_id, start_url, page_depth, max_pages_per_site,
+                        timeout, store_html, respect_robots, page_crawl_delay,
+                    )
+                )
+                for feed_id, start_url in site_rows
+            ]
+            page_total = len(page_tasks)
+            page_results: list[tuple[str, int, int]] = []
+            page_log_every = max(1, page_total // 100) if page_total else 1
+            for completed, task in enumerate(asyncio.as_completed(page_tasks), start=1):
+                page_results.append(await task)
+                if completed % page_log_every == 0 or completed == page_total:
+                    pages_so_far = sum(f for _, f, _ in page_results)
+                    new_pages_so_far = sum(n for _, _, n in page_results)
+                    pct = completed / page_total * 100 if page_total else 100
+                    log.info(
+                        "Pages progress: %d/%d sites (%.1f%%) | pages_fetched=%d new_pages=%d",
+                        completed, page_total, pct, pages_so_far, new_pages_so_far,
+                    )
+            pages_fetched_total = sum(f for _, f, _ in page_results)
+            new_pages_total = sum(n for _, _, n in page_results)
+
         elapsed = time.monotonic() - t0
 
-    ok = sum(1 for status, _ in results if status == "ok")
-    skipped = sum(1 for status, _ in results if status == "skipped")
-    failed = len(results) - ok - skipped
-    new_entries = sum(n for _, n in results)
-
     conn.execute(
-        "UPDATE runs SET finished_at = ?, feeds_total = ?, feeds_ok = ?, feeds_failed = ?, new_entries = ? "
-        "WHERE id = ?",
-        (now_iso(), len(urls), ok, failed, new_entries, run_id),
+        "UPDATE runs SET finished_at = ?, feeds_total = ?, feeds_ok = ?, feeds_failed = ?, new_entries = ?, "
+        "pages_fetched = ?, new_pages = ? WHERE id = ?",
+        (now_iso(), len(urls), ok, failed, new_entries, pages_fetched_total, new_pages_total, run_id),
     )
     conn.commit()
     conn.close()
 
     log.info(
-        "Done in %.1fs: %d feeds total, %d ok, %d skipped, %d failed, %d new entries",
-        elapsed, len(urls), ok, skipped, failed, new_entries,
+        "Done in %.1fs: %d feeds total, %d ok, %d skipped, %d failed, %d new entries, "
+        "%d pages fetched, %d new pages",
+        elapsed, len(urls), ok, skipped, failed, new_entries, pages_fetched_total, new_pages_total,
     )
 
 
@@ -856,6 +922,17 @@ def main() -> None:
         action="store_true",
         help="Run a full crawl even if one already completed this month",
     )
+    crawl_parser.add_argument(
+        "--skip-pages",
+        action="store_true",
+        help="Only refresh RSS/Atom feed entries; don't also crawl each site's full pages",
+    )
+    crawl_parser.add_argument("--page-concurrency", type=int, default=DEFAULT_PAGE_CONCURRENCY, help="Max sites full-page-crawled concurrently")
+    crawl_parser.add_argument("--depth", type=int, default=DEFAULT_PAGE_DEPTH, help="Max link-follow depth from each site's homepage")
+    crawl_parser.add_argument("--max-pages-per-site", type=int, default=DEFAULT_MAX_PAGES_PER_SITE, help="Max pages to fetch per site")
+    crawl_parser.add_argument("--no-html", action="store_true", help="Don't store raw page HTML, only extracted text")
+    crawl_parser.add_argument("--ignore-robots", action="store_true", help="Don't respect robots.txt (not recommended)")
+    crawl_parser.add_argument("--page-crawl-delay", type=float, default=DEFAULT_PAGE_CRAWL_DELAY, help="Delay in seconds between requests to the same site")
 
     pages_parser = subparsers.add_parser(
         "pages", help="Crawl the full site (same-domain pages) behind each feed and store page content"
@@ -919,6 +996,13 @@ def main() -> None:
                 args.limit,
                 args.recheck_hours,
                 args.force,
+                args.skip_pages,
+                args.page_concurrency,
+                args.depth,
+                args.max_pages_per_site,
+                not args.no_html,
+                not args.ignore_robots,
+                args.page_crawl_delay,
             )
         )
     except KeyboardInterrupt:

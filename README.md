@@ -14,6 +14,15 @@ repo on each run — no paid infra required.
   skipped, and per-feed health (last status, consecutive errors,
   ETag/Last-Modified) is tracked so future runs use conditional GETs and
   skip feeds checked too recently (`--recheck-hours`, default 6h).
+- **`cottagecrawl crawl` also crawls each site's full pages by default.**
+  After refreshing a feed's entries, it follows same-domain links from that
+  site's homepage (depth-limited BFS, robots.txt respected) and stores raw
+  HTML + extracted readable text for every page found. This is scoped to
+  the exact same set of sites the run just processed, so `--limit N` caps
+  both the feed refresh *and* the page crawl to the first N sites. Pass
+  `--skip-pages` to only refresh feed entries (the old behavior). Tune with
+  `--depth`, `--max-pages-per-site`, `--no-html`, `--ignore-robots`,
+  `--page-concurrency`, `--page-crawl-delay`.
 - **One full crawl per calendar month**: `cottagecrawl crawl` records which
   month (`YYYY-MM`) each run belongs to and refuses to start a second full
   crawl in the same month (pass `--force` to override). Runs made with
@@ -54,9 +63,10 @@ uv tool install --editable .
 
 cottagecrawl crawl                                # uses defaults (data/cottage-crawl.db)
 cottagecrawl crawl --concurrency 60 --timeout 15
-cottagecrawl crawl --limit 10                     # quick test run against a handful of feeds
+cottagecrawl crawl --limit 10                     # crawls entries + full site pages for the first 10 sites
+cottagecrawl crawl --limit 10 --skip-pages        # feed entries only, no page crawl (old behavior)
 cottagecrawl crawl --force                        # re-run a full crawl even if this month's is done
-cottagecrawl status                               # show feed/entry counts, health, status by month
+cottagecrawl status                               # show feed/entry/page counts, health, status by month
 cottagecrawl --version
 
 # Build index.txt by merging feed/site URLs from every source listed in
@@ -69,9 +79,11 @@ cottagecrawl seed --sources-file sources.txt --output index.txt
 cottagecrawl seed --dedupe-by url                         # keep every URL, even if a domain repeats
 cottagecrawl crawl --feeds-url index.txt                 # crawl using the generated index
 
-# Crawl the full site behind each feed (not just RSS entries): follows
-# same-domain links from each site's homepage, respects robots.txt, and
-# stores raw HTML + extracted readable text per page.
+# cottagecrawl crawl already does a full-site page crawl for every site it
+# processes (see above). Use `cottagecrawl pages` standalone when you want to
+# (re-)crawl pages for sites already in the database without re-fetching
+# feeds -- e.g. a backfill pass with different depth/page limits, or after
+# an earlier `--skip-pages` run.
 cottagecrawl pages --limit 10 --depth 1 --max-pages 5   # quick test run
 cottagecrawl pages                                       # depth=2, max 200 pages/site by default
 cottagecrawl pages --no-html                             # save space: store extracted text only
@@ -93,8 +105,12 @@ uv run cottagecrawl status
   last status, consecutive error count, ETag/Last-Modified for conditional
   requests.
 - `entries` — one row per post, deduplicated per feed by guid/link.
+- `pages` — one row per crawled site page: url, title, extracted text,
+  raw HTML (unless `--no-html`), status code, link depth. Deduplicated per
+  feed by url.
 - `runs` — one row per crawl run: month (`YYYY-MM`), whether it was a limited
-  test run, totals, successes, failures, new entries.
+  test run, totals, successes, failures, new entries, pages fetched, new
+  pages.
 
 Query examples:
 
