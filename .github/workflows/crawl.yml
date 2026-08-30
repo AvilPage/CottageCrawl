@@ -24,7 +24,7 @@ jobs:
         run: pip install -e .
 
       - name: Run crawler
-        run: cottagecrawl --db data/cottage-crawl.db
+        run: cottagecrawl crawl --db data/cottage-crawl.db
 
       - name: Commit updated database
         run: |

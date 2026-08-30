@@ -35,16 +35,18 @@ pip install -e .
 # or, with uv:
 uv tool install --editable .
 
-cottagecrawl                                # uses defaults (data/cottage-crawl.db)
-cottagecrawl --concurrency 60 --timeout 15
-cottagecrawl --limit 10                     # quick test run against a handful of feeds
+cottagecrawl crawl                                # uses defaults (data/cottage-crawl.db)
+cottagecrawl crawl --concurrency 60 --timeout 15
+cottagecrawl crawl --limit 10                     # quick test run against a handful of feeds
+cottagecrawl status                               # show feed/entry counts, health, last run
 cottagecrawl --version
 ```
 
 You can also run it without installing, via `uv run`:
 
 ```bash
-uv run cottagecrawl --limit 10
+uv run cottagecrawl crawl --limit 10
+uv run cottagecrawl status
 ```
 
 ## Database schema

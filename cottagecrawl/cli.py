@@ -10,8 +10,9 @@ re-run repeatedly: feeds and entries are upserted/deduplicated, so re-running
 only adds genuinely new posts and refreshes feed health stats.
 
 Usage:
-    cottagecrawl [--feeds-url URL] [--db PATH] [--concurrency N] [--timeout SECONDS]
-                 [--limit N] [--recheck-hours HOURS]
+    cottagecrawl crawl [--feeds-url URL] [--db PATH] [--concurrency N] [--timeout SECONDS]
+                       [--limit N] [--recheck-hours HOURS]
+    cottagecrawl status [--db PATH]
 """
 from __future__ import annotations
 
@@ -303,23 +304,95 @@ async def run(
     )
 
 
+def cmd_status(db_path: Path) -> None:
+    """Print a summary of the crawl database: feed/entry counts, health, and last run."""
+    if not db_path.exists():
+        print(f"No database found at {db_path}. Run `cottagecrawl crawl` first.")
+        return
+
+    conn = sqlite3.connect(db_path)
+    try:
+        feeds_total = conn.execute("SELECT COUNT(*) FROM feeds").fetchone()[0]
+        entries_total = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+
+        status_rows = conn.execute(
+            "SELECT COALESCE(last_status, 'never_checked') AS status, COUNT(*) "
+            "FROM feeds GROUP BY status ORDER BY COUNT(*) DESC"
+        ).fetchall()
+
+        failing_rows = conn.execute(
+            "SELECT url, last_status, consecutive_errors FROM feeds "
+            "WHERE consecutive_errors >= 3 ORDER BY consecutive_errors DESC LIMIT 10"
+        ).fetchall()
+
+        last_run = conn.execute(
+            "SELECT started_at, finished_at, feeds_total, feeds_ok, feeds_failed, new_entries "
+            "FROM runs ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+
+        db_size_mb = db_path.stat().st_size / (1024 * 1024)
+
+        print(f"Database: {db_path} ({db_size_mb:.1f} MB)")
+        print(f"Feeds:    {feeds_total}")
+        print(f"Entries:  {entries_total}")
+        print()
+        print("Feed status breakdown:")
+        for status, count in status_rows:
+            print(f"  {status:<18} {count}")
+
+        if failing_rows:
+            print()
+            print("Top persistently failing feeds (>= 3 consecutive errors):")
+            for url, status, errors in failing_rows:
+                print(f"  {errors:>3} errors  {status:<16} {url}")
+
+        print()
+        if last_run:
+            started_at, finished_at, r_total, r_ok, r_failed, r_new = last_run
+            state = "finished" if finished_at else "in progress / interrupted"
+            print(f"Last run ({state}):")
+            print(f"  started:  {started_at}")
+            print(f"  finished: {finished_at or '-'}")
+            print(f"  feeds:    total={r_total} ok={r_ok} failed={r_failed}")
+            print(f"  new entries: {r_new}")
+        else:
+            print("No runs recorded yet.")
+    finally:
+        conn.close()
+
+
 def main() -> None:
     from cottagecrawl import __version__
 
     parser = argparse.ArgumentParser(prog="cottagecrawl", description=__doc__)
     parser.add_argument("--version", action="version", version=f"cottagecrawl {__version__}")
-    parser.add_argument("--feeds-url", default=DEFAULT_FEEDS_URL, help="URL of the newline-delimited feed list")
-    parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database file")
-    parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, help="Max concurrent feed fetches")
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-feed HTTP timeout in seconds")
-    parser.add_argument("--limit", type=int, default=None, help="Only process N feeds, prioritizing least-recently-checked (for testing)")
-    parser.add_argument(
+    subparsers = parser.add_subparsers(dest="command")
+
+    crawl_parser = subparsers.add_parser("crawl", help="Fetch feeds and update the database")
+    crawl_parser.add_argument("--feeds-url", default=DEFAULT_FEEDS_URL, help="URL of the newline-delimited feed list")
+    crawl_parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database file")
+    crawl_parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, help="Max concurrent feed fetches")
+    crawl_parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-feed HTTP timeout in seconds")
+    crawl_parser.add_argument("--limit", type=int, default=None, help="Only process N feeds, prioritizing least-recently-checked (for testing)")
+    crawl_parser.add_argument(
         "--recheck-hours",
         type=float,
         default=DEFAULT_RECHECK_HOURS,
         help="Skip feeds checked more recently than this many hours ago (0 disables skipping)",
     )
+
+    status_parser = subparsers.add_parser("status", help="Show database stats and last-run summary")
+    status_parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database file")
+
     args = parser.parse_args()
+
+    if args.command is None:
+        parser.print_help()
+        sys.exit(1)
+
+    if args.command == "status":
+        cmd_status(Path(args.db))
+        return
 
     try:
         asyncio.run(run(args.feeds_url, Path(args.db), args.concurrency, args.timeout, args.limit, args.recheck_hours))
